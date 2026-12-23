@@ -19,6 +19,7 @@
 //	{"g":["52.4","4.9"]} geopoint [lat,lng], canonical double strings
 //	{"a":[...]}         array of tagged values
 //	{"m":{...}}         map of field name -> tagged value
+//	{"v":0}             vector stored outside the JSON, by index (see SplitFields)
 //
 // A document's data column is the "m" payload of its root: {"field": <tagged>, ...}.
 // The encoding round-trips byte-perfectly through Value protos; jsonb only
@@ -48,7 +49,7 @@ const timestampLayout = "2006-01-02T15:04:05.000000Z07:00"
 
 // MarshalFields encodes a document's fields map to canonical tagged JSON.
 func MarshalFields(fields map[string]*pb.Value) ([]byte, error) {
-	obj, err := encodeMapPayload(fields)
+	obj, err := encodeMapPayload(fields, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -57,16 +58,12 @@ func MarshalFields(fields map[string]*pb.Value) ([]byte, error) {
 
 // UnmarshalFields decodes a document data column back into a fields map.
 func UnmarshalFields(data []byte) (map[string]*pb.Value, error) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("value: bad document data: %w", err)
-	}
-	return decodeMapPayload(raw)
+	return JoinFields(data, nil)
 }
 
 // Marshal encodes a single value to canonical tagged JSON.
 func Marshal(v *pb.Value) ([]byte, error) {
-	obj, err := encode(v)
+	obj, err := encode(v, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -76,10 +73,12 @@ func Marshal(v *pb.Value) ([]byte, error) {
 // Unmarshal decodes a single tagged JSON value.
 func Unmarshal(data []byte) (*pb.Value, error) {
 	var raw json.RawMessage = data
-	return decode(raw)
+	return decode(raw, nil)
 }
 
-func encode(v *pb.Value) (any, error) {
+// encode builds the tagged form of v. sp, when not nil, receives the vectors
+// found instead of leaving them in the result.
+func encode(v *pb.Value, sp *splitter) (any, error) {
 	switch t := v.GetValueType().(type) {
 	case *pb.Value_NullValue, nil:
 		return map[string]any{"z": nil}, nil
@@ -113,7 +112,7 @@ func encode(v *pb.Value) (any, error) {
 	case *pb.Value_ArrayValue:
 		arr := make([]any, 0, len(t.ArrayValue.GetValues()))
 		for _, el := range t.ArrayValue.GetValues() {
-			enc, err := encode(el)
+			enc, err := encode(el, nil) // an array element has no field path
 			if err != nil {
 				return nil, err
 			}
@@ -121,7 +120,13 @@ func encode(v *pb.Value) (any, error) {
 		}
 		return map[string]any{"a": arr}, nil
 	case *pb.Value_MapValue:
-		obj, err := encodeMapPayload(t.MapValue.GetFields())
+		if sp != nil {
+			if data, ok := PackVector(v); ok {
+				sp.vecs = append(sp.vecs, VectorField{Path: sp.path.String(), Data: data})
+				return map[string]any{"v": len(sp.vecs) - 1}, nil
+			}
+		}
+		obj, err := encodeMapPayload(t.MapValue.GetFields(), sp)
 		if err != nil {
 			return nil, err
 		}
@@ -131,22 +136,41 @@ func encode(v *pb.Value) (any, error) {
 	}
 }
 
-func encodeMapPayload(fields map[string]*pb.Value) (map[string]any, error) {
+func encodeMapPayload(fields map[string]*pb.Value, sp *splitter) (map[string]any, error) {
 	obj := make(map[string]any, len(fields))
-	for k, fv := range fields {
+	encodeField := func(k string, fv *pb.Value) error {
 		if strings.ContainsRune(k, 0) {
-			return nil, fmt.Errorf("value: field name contains NUL byte")
+			return fmt.Errorf("value: field name contains NUL byte")
 		}
-		enc, err := encode(fv)
+		enc, err := encode(fv, sp)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		obj[k] = enc
+		return nil
+	}
+	if sp == nil {
+		for k, fv := range fields {
+			if err := encodeField(k, fv); err != nil {
+				return nil, err
+			}
+		}
+		return obj, nil
+	}
+	// Sorted, so that the same document always numbers its vectors the same way
+	// and an unchanged vector is recognised as unchanged.
+	for _, k := range sortedKeys(fields) {
+		sp.path = append(sp.path, k)
+		if err := encodeField(k, fields[k]); err != nil {
+			return nil, err
+		}
+		sp.path = sp.path[:len(sp.path)-1]
 	}
 	return obj, nil
 }
 
-func decode(raw json.RawMessage) (*pb.Value, error) {
+// decode reads a tagged value. vecs holds the vectors {"v": i} refers to.
+func decode(raw json.RawMessage, vecs [][]byte) (*pb.Value, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return nil, fmt.Errorf("value: bad tagged value: %w", err)
@@ -252,7 +276,7 @@ func decode(raw json.RawMessage) (*pb.Value, error) {
 			}
 			values := make([]*pb.Value, 0, len(elems))
 			for _, el := range elems {
-				v, err := decode(el)
+				v, err := decode(el, vecs)
 				if err != nil {
 					return nil, err
 				}
@@ -264,11 +288,20 @@ func decode(raw json.RawMessage) (*pb.Value, error) {
 			if err := json.Unmarshal(payload, &raw); err != nil {
 				return nil, err
 			}
-			fields, err := decodeMapPayload(raw)
+			fields, err := decodeMapPayload(raw, vecs)
 			if err != nil {
 				return nil, err
 			}
 			return &pb.Value{ValueType: &pb.Value_MapValue{MapValue: &pb.MapValue{Fields: fields}}}, nil
+		case "v":
+			var i int
+			if err := json.Unmarshal(payload, &i); err != nil {
+				return nil, err
+			}
+			if i < 0 || i >= len(vecs) {
+				return nil, fmt.Errorf("value: vector %d is missing, document has %d", i, len(vecs))
+			}
+			return unpackVector(vecs[i])
 		default:
 			return nil, fmt.Errorf("value: unknown tag %q", tag)
 		}
@@ -276,10 +309,10 @@ func decode(raw json.RawMessage) (*pb.Value, error) {
 	panic("unreachable")
 }
 
-func decodeMapPayload(raw map[string]json.RawMessage) (map[string]*pb.Value, error) {
+func decodeMapPayload(raw map[string]json.RawMessage, vecs [][]byte) (map[string]*pb.Value, error) {
 	fields := make(map[string]*pb.Value, len(raw))
 	for k, rv := range raw {
-		v, err := decode(rv)
+		v, err := decode(rv, vecs)
 		if err != nil {
 			return nil, fmt.Errorf("field %q: %w", k, err)
 		}

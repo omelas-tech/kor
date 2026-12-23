@@ -9,7 +9,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/omelas-tech/kor/internal/index"
-	"github.com/omelas-tech/kor/internal/value"
 )
 
 // Index registry and entry maintenance.
@@ -154,7 +153,7 @@ func (s *Store) MarkIndexReady(ctx context.Context, d index.Def) error {
 // a partial backfill must never leave an index eligible for reads.
 func (s *Store) BackfillIndex(ctx context.Context, d index.Def) (int64, error) {
 	rows, err := s.Pool.Query(ctx,
-		`SELECT name, data FROM documents WHERE collection_id = $1 ORDER BY name`, d.CollectionID)
+		`SELECT `+docColumns+` FROM documents WHERE collection_id = $1 ORDER BY name`, d.CollectionID)
 	if err != nil {
 		return 0, fmt.Errorf("store: backfill scan: %w", err)
 	}
@@ -164,19 +163,13 @@ func (s *Store) BackfillIndex(ctx context.Context, d index.Def) (int64, error) {
 	}
 	var batch []pending
 	for rows.Next() {
-		var name string
-		var raw []byte
-		if err := rows.Scan(&name, &raw); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		fields, err := value.UnmarshalFields(raw)
+		doc, err := scanDoc(rows)
 		if err != nil {
 			rows.Close()
-			return 0, fmt.Errorf("store: backfill decode %s: %w", name, err)
+			return 0, fmt.Errorf("store: backfill: %w", err)
 		}
-		for _, key := range d.Keys(name, fields) {
-			batch = append(batch, pending{name, key})
+		for _, key := range d.Keys(doc.Name, doc.Fields) {
+			batch = append(batch, pending{doc.Name, key})
 		}
 	}
 	rows.Close()

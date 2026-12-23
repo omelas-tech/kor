@@ -94,7 +94,7 @@ func (s *Store) runNameOrdered(ctx context.Context, q *query.Query, where string
 			where += fmt.Sprintf(" AND name %s $%d", op, len(args))
 		}
 	}
-	sql := `SELECT name, data, create_time, update_time FROM documents WHERE ` + where +
+	sql := `SELECT ` + docColumns + ` FROM documents WHERE ` + where +
 		` ORDER BY name ` + order
 	// LIMIT pushdown is only safe when Go-side evaluation cannot drop rows.
 	if q.Where == nil && q.Offset == 0 && q.Limit >= 0 {
@@ -144,7 +144,7 @@ func (s *Store) runNameOrdered(ctx context.Context, q *query.Query, where string
 // semantics here are the reference implementation.
 func (s *Store) runGeneral(ctx context.Context, q *query.Query, where string, args []any, yield func(*Doc) error) error {
 	rows, err := s.Pool.Query(ctx,
-		`SELECT name, data, create_time, update_time FROM documents WHERE `+where, args...)
+		`SELECT `+docColumns+` FROM documents WHERE `+where, args...)
 	if err != nil {
 		return fmt.Errorf("store: query: %w", err)
 	}
@@ -331,7 +331,7 @@ func equalityProbes(path value.FieldPath, operand *pb.Value, build func(value.Fi
 	return group
 }
 
-// scanDoc reads one row from a documents SELECT.
+// scanDoc reads one row of docColumns.
 func scanDoc(rows interface {
 	Scan(dest ...any) error
 }) (*Doc, error) {
@@ -339,15 +339,16 @@ func scanDoc(rows interface {
 		name                   string
 		data                   []byte
 		createTime, updateTime time.Time
+		vecs                   [][]byte
 	)
-	if err := rows.Scan(&name, &data, &createTime, &updateTime); err != nil {
+	if err := rows.Scan(&name, &data, &createTime, &updateTime, &vecs); err != nil {
 		return nil, err
 	}
-	fields, err := value.UnmarshalFields(data)
+	fields, err := value.JoinFields(data, vecs)
 	if err != nil {
 		return nil, fmt.Errorf("store: document %s: %w", name, err)
 	}
-	return &Doc{Name: name, Fields: fields, CreateTime: createTime.UTC(), UpdateTime: updateTime.UTC()}, nil
+	return &Doc{Name: name, Fields: fields, CreateTime: createTime.UTC(), UpdateTime: updateTime.UTC(), vectors: len(vecs)}, nil
 }
 
 // runIndexed streams a query from a composite index.

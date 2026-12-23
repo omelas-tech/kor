@@ -56,6 +56,11 @@ func Parse(parent string, sq *pb.StructuredQuery) (*Query, error) {
 	if sq == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing structured query")
 	}
+	// The limit of a vector query is inside find_nearest, so ignoring the field
+	// would return the whole collection as if it were the nearest documents.
+	if sq.GetFindNearest() != nil {
+		return nil, status.Error(codes.Unimplemented, "kor: vector queries (find_nearest) are not supported")
+	}
 	if len(sq.GetFrom()) != 1 {
 		return nil, status.Errorf(codes.InvalidArgument, "queries must have exactly one collection selector, got %d", len(sq.GetFrom()))
 	}

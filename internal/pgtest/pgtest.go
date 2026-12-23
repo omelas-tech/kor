@@ -83,7 +83,7 @@ func run(m *testing.M) int {
 // DSN creates a fresh database in the test cluster and returns its DSN.
 // Tests are skipped when no cluster is available (e.g. Postgres not
 // installed), and fail when the cluster exists but provisioning breaks.
-func DSN(t *testing.T) string {
+func DSN(t testing.TB) string {
 	t.Helper()
 	if clusterErr != nil {
 		t.Skipf("pgtest: no cluster: %v", clusterErr)

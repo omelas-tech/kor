@@ -50,7 +50,20 @@ type Doc struct {
 	Fields     map[string]*pb.Value
 	CreateTime time.Time
 	UpdateTime time.Time
+
+	vectors int // how many of its vectors are in document_vectors
 }
+
+// docColumns is the select list scanDocs and scanDoc read. The vectors come
+// from the same statement as the JSON that refers to them, so both belong to one
+// snapshot; a second query could pair a document with another version's vectors.
+//
+// FOR UPDATE does not extend that to a statement that waited for a row lock:
+// Postgres re-reads the locked row but not the subquery. applyCommit is safe
+// because its advisory locks have already serialized writers of the document.
+const docColumns = `name, data, create_time, update_time,
+	CASE WHEN has_vectors THEN ARRAY(
+		SELECT v.data FROM document_vectors v WHERE v.doc_name = documents.name ORDER BY v.ord) END`
 
 // Open connects, applies migrations, and returns the store.
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -164,7 +177,7 @@ func (s *Store) GetDocuments(ctx context.Context, names []string) (map[string]*D
 		return map[string]*Doc{}, nil
 	}
 	rows, err := s.Pool.Query(ctx,
-		`SELECT name, data, create_time, update_time FROM documents WHERE name = ANY($1)`, names)
+		`SELECT `+docColumns+` FROM documents WHERE name = ANY($1)`, names)
 	if err != nil {
 		return nil, fmt.Errorf("store: get documents: %w", err)
 	}
@@ -173,22 +186,14 @@ func (s *Store) GetDocuments(ctx context.Context, names []string) (map[string]*D
 }
 
 func scanDocs(rows pgx.Rows) (map[string]*Doc, error) {
+	defer rows.Close()
 	out := map[string]*Doc{}
 	for rows.Next() {
-		var (
-			name       string
-			data       []byte
-			createTime time.Time
-			updateTime time.Time
-		)
-		if err := rows.Scan(&name, &data, &createTime, &updateTime); err != nil {
+		doc, err := scanDoc(rows)
+		if err != nil {
 			return nil, err
 		}
-		fields, err := value.UnmarshalFields(data)
-		if err != nil {
-			return nil, fmt.Errorf("store: document %s: %w", name, err)
-		}
-		out[name] = &Doc{Name: name, Fields: fields, CreateTime: createTime.UTC(), UpdateTime: updateTime.UTC()}
+		out[doc.Name] = doc
 	}
 	return out, rows.Err()
 }
@@ -232,7 +237,7 @@ type guardReader struct {
 }
 
 func (g *guardReader) Get(ctx context.Context, name string) (*Doc, error) {
-	rows, err := g.tx.Query(ctx, `SELECT name, data, create_time, update_time FROM documents WHERE name = $1`, name)
+	rows, err := g.tx.Query(ctx, `SELECT `+docColumns+` FROM documents WHERE name = $1`, name)
 	if err != nil {
 		return nil, fmt.Errorf("store: guard read %s: %w", name, err)
 	}
@@ -308,7 +313,7 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 
 	states := map[string]*writes.DocState{}
 	rows, err := tx.Query(ctx,
-		`SELECT name, data, create_time, update_time FROM documents WHERE name = ANY($1) FOR UPDATE`, lockSet)
+		`SELECT `+docColumns+` FROM documents WHERE name = ANY($1) FOR UPDATE`, lockSet)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("store: lock documents: %w", err)
 	}
@@ -401,17 +406,24 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			continue
 		}
 		if st.Exists {
-			data, err := value.MarshalFields(st.Fields)
+			data, vecs, err := value.SplitFields(st.Fields)
 			if err != nil {
 				return nil, time.Time{}, status.Errorf(codes.InvalidArgument, "document %s: %v", name, err)
 			}
 			p := paths[name]
 			if _, err := tx.Exec(ctx, `
-				INSERT INTO documents (name, parent_path, collection_id, doc_id, data, create_time, update_time)
-				VALUES ($1, $2, $3, $4, $5, $6, $7)
-				ON CONFLICT (name) DO UPDATE SET data = $5, update_time = $7`,
-				name, p.ParentPath, p.CollectionID, p.DocID, data, st.CreateTime, st.UpdateTime); err != nil {
+				INSERT INTO documents (name, parent_path, collection_id, doc_id, data, create_time, update_time, has_vectors)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+				ON CONFLICT (name) DO UPDATE SET data = $5, update_time = $7, has_vectors = $8`,
+				name, p.ParentPath, p.CollectionID, p.DocID, data, st.CreateTime, st.UpdateTime, len(vecs) > 0); err != nil {
 				return nil, time.Time{}, fmt.Errorf("store: upsert %s: %w", name, err)
+			}
+			stored := 0
+			if doc, ok := existing[name]; ok {
+				stored = doc.vectors
+			}
+			if err := writeVectors(ctx, tx, name, p.CollectionID, vecs, stored); err != nil {
+				return nil, time.Time{}, err
 			}
 			if _, err := tx.Exec(ctx, `
 				INSERT INTO collections (parent_path, collection_id) VALUES ($1, $2)

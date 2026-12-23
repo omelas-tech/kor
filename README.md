@@ -129,6 +129,10 @@ loudly when parsing your config), and the planner declines `OR` composites
 across different fields and a second inequality field. Both fall back to the
 general path, which answers them correctly.
 
+Vector values are stored and returned exactly, as packed floats in their own
+table rather than in the document's JSON. Vector queries (`find_nearest`) are
+refused with `UNIMPLEMENTED` until they can be answered correctly.
+
 On the roadmap (in build order):
 
 | Phase | Scope |

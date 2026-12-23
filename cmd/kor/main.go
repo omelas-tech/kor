@@ -17,6 +17,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"reflect"
 	"slices"
 	"time"
 
@@ -661,7 +662,29 @@ func equalData(a, b any) bool {
 			return math.IsNaN(bv)
 		}
 		return av == bv
+	case firestore.Vector64:
+		bv, ok := b.(firestore.Vector64)
+		return ok && equalFloats(av, bv)
+	case firestore.Vector32:
+		bv, ok := b.(firestore.Vector32)
+		return ok && equalFloats(av, bv)
 	default:
-		return a == b
+		// DeepEqual, not ==: comparing two interfaces that hold a slice or map
+		// type this switch does not know panics at run time.
+		return reflect.DeepEqual(a, b)
 	}
+}
+
+// equalFloats compares vector components the way equalData compares numbers:
+// NaN equals NaN.
+func equalFloats[T float32 | float64](a, b []T) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] && !(a[i] != a[i] && b[i] != b[i]) {
+			return false
+		}
+	}
+	return true
 }

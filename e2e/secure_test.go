@@ -290,3 +290,27 @@ func TestClientEndpointListen(t *testing.T) {
 	_ = iterator.Done
 	_ = pb.TargetChange_REMOVE
 }
+
+// A vector query is decided like any other: by its filters, and then on every
+// document as stored, not as returned with the distance written over a field.
+func TestClientEndpointVectorQueries(t *testing.T) {
+	ctx := context.Background()
+	env := startSecure(t)
+	for id, owner := range map[string]string{"a1": "alice", "a2": "alice", "b1": "bob"} {
+		if _, err := env.admin.Doc("notes/"+id).Set(ctx, map[string]any{"owner": owner, "e": firestore.Vector64{1, 0}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alice := dialAs(t, env.addr, env.token(t, "alice", nil))
+	v := firestore.Vector64{1, 0}
+	notes := alice.Collection("notes")
+	opts := &firestore.FindNearestOptions{DistanceResultField: "owner"}
+	docs, err := notes.Where("owner", "==", "alice").FindNearest("e", v, 10, firestore.DistanceMeasureCosine, opts).Documents(ctx).GetAll()
+	if err != nil || len(docs) != 2 || docs[0].Ref.ID != "a1" || docs[1].Ref.ID != "a2" || docs[0].Data()["owner"] != 0.0 {
+		t.Fatalf("my nearest notes: %v, %v", docs, err)
+	}
+	_, err = notes.FindNearest("e", v, 10, firestore.DistanceMeasureCosine, nil).Documents(ctx).GetAll()
+	wantCode(t, "unfiltered vector query", err, codes.PermissionDenied)
+	_, err = notes.Where("owner", "==", "bob").FindNearest("e", v, 10, firestore.DistanceMeasureCosine, nil).Documents(ctx).GetAll()
+	wantCode(t, "bob's nearest notes", err, codes.PermissionDenied)
+}

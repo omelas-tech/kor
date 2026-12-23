@@ -6,11 +6,15 @@
 package query
 
 import (
+	"maps"
+	"strings"
+
 	pb "cloud.google.com/go/firestore/apiv1/firestorepb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/omelas-tech/kor/internal/value"
+	"github.com/omelas-tech/kor/internal/vector"
 )
 
 // Direction of an ordering term.
@@ -49,17 +53,98 @@ type Query struct {
 
 	Projection []value.FieldPath // nil = full document
 	KeysOnly   bool
+
+	// Nearest makes this a vector query: results come in order of distance, and
+	// Order only breaks ties. Limit is then always set.
+	Nearest *Nearest
+}
+
+// Nearest is the find_nearest clause of a vector query.
+type Nearest struct {
+	Path    value.FieldPath
+	Vector  []float64
+	Measure vector.Measure
+	// Threshold leaves out documents farther than this; nil keeps them all.
+	Threshold *float64
+	// DistanceField is the name, not a path, of the result field that receives
+	// the distance. Empty = not reported.
+	DistanceField string
+}
+
+// Distance scores a document. ok is false when it has no vector of the query's
+// dimension, which leaves it out of the results.
+func (n *Nearest) Distance(fields map[string]*pb.Value) (d float64, ok bool) {
+	v, ok := value.GetField(fields, n.Path)
+	if !ok {
+		return 0, false
+	}
+	x, ok := value.Vector(v)
+	if !ok || len(x) != len(n.Vector) {
+		return 0, false
+	}
+	return vector.Distance(n.Measure, n.Vector, x), true
+}
+
+// Within reports whether a distance passes the threshold. An undefined (NaN)
+// distance passes only when there is none.
+func (n *Nearest) Within(d float64) bool {
+	return n.Threshold == nil || vector.Key(n.Measure, d) <= vector.Key(n.Measure, *n.Threshold)
+}
+
+// maxNearest is Firestore's limit on the results of a vector query.
+const maxNearest = 1000
+
+func (q *Query) parseNearest(sq *pb.StructuredQuery) error {
+	fn := sq.GetFindNearest()
+	bad := func(format string, args ...any) error {
+		return status.Errorf(codes.InvalidArgument, format, args...)
+	}
+	switch {
+	case sq.GetLimit() != nil:
+		return bad("A query limit cannot be used with FindNearest")
+	case sq.GetOffset() != 0:
+		return bad("A query offset cannot be used with FindNearest")
+	case sq.GetStartAt() != nil || sq.GetEndAt() != nil:
+		return bad("A cursor cannot be used with FindNearest")
+	case fn.GetLimit().GetValue() < 1 || fn.GetLimit().GetValue() > maxNearest:
+		return bad("FindNearest.limit must be a positive integer of no more than %d", maxNearest)
+	}
+	q.Limit = fn.GetLimit().GetValue()
+	n := &Nearest{DistanceField: fn.GetDistanceResultField()}
+	switch fn.GetDistanceMeasure() {
+	case pb.StructuredQuery_FindNearest_EUCLIDEAN:
+		n.Measure = vector.Euclidean
+	case pb.StructuredQuery_FindNearest_COSINE:
+		n.Measure = vector.Cosine
+	case pb.StructuredQuery_FindNearest_DOT_PRODUCT:
+		n.Measure = vector.DotProduct
+	default:
+		return bad("Unknown Distance Measure.")
+	}
+	path, err := value.ParseFieldPath(fn.GetVectorField().GetFieldPath())
+	if err != nil {
+		return bad("bad vector field %q: %v", fn.GetVectorField().GetFieldPath(), err)
+	}
+	n.Path = path
+	if err := value.CheckVector(fn.GetQueryVector()); err != nil {
+		return bad("%v", err)
+	}
+	n.Vector, _ = value.Vector(fn.GetQueryVector())
+	if t := fn.GetDistanceThreshold(); t != nil {
+		x := t.GetValue()
+		n.Threshold = &x
+	}
+	if f := n.DistanceField; len(f) >= 4 && strings.HasPrefix(f, "__") && strings.HasSuffix(f, "__") {
+		return bad("The distanceResultField.property.name %q is reserved.", f)
+	}
+	q.Nearest = n
+	return nil
 }
 
 // Parse validates a StructuredQuery and computes the effective ordering.
 func Parse(parent string, sq *pb.StructuredQuery) (*Query, error) {
 	if sq == nil {
 		return nil, status.Error(codes.InvalidArgument, "missing structured query")
-	}
-	// The limit of a vector query is inside find_nearest, so ignoring the field
-	// would return the whole collection as if it were the nearest documents.
-	if sq.GetFindNearest() != nil {
-		return nil, status.Error(codes.Unimplemented, "kor: vector queries (find_nearest) are not supported")
 	}
 	if len(sq.GetFrom()) != 1 {
 		return nil, status.Errorf(codes.InvalidArgument, "queries must have exactly one collection selector, got %d", len(sq.GetFrom()))
@@ -75,6 +160,11 @@ func Parse(parent string, sq *pb.StructuredQuery) (*Query, error) {
 	}
 	if sq.GetLimit() != nil {
 		q.Limit = sq.GetLimit().GetValue()
+	}
+	if sq.GetFindNearest() != nil {
+		if err := q.parseNearest(sq); err != nil {
+			return nil, err
+		}
 	}
 
 	// Explicit ordering.
@@ -534,9 +624,9 @@ func (q *Query) NameCursorBounds() (start, end string, startIncl, endIncl bool, 
 	return s, e, startIncl, endIncl, true
 }
 
-// ApplyProjection reduces a document's fields to the selected paths.
+// applyProjection reduces a document's fields to the selected paths.
 // Returns the input map unchanged for full-document queries.
-func (q *Query) ApplyProjection(fields map[string]*pb.Value) map[string]*pb.Value {
+func (q *Query) applyProjection(fields map[string]*pb.Value) map[string]*pb.Value {
 	if q.KeysOnly {
 		return map[string]*pb.Value{}
 	}
@@ -550,4 +640,18 @@ func (q *Query) ApplyProjection(fields map[string]*pb.Value) map[string]*pb.Valu
 		}
 	}
 	return out
+}
+
+// ResultFields is what the query returns for a document: its fields, with the
+// distance of a vector query added when it was asked for, projected. The
+// distance goes in first, so a projection that does not name it drops it.
+func (q *Query) ResultFields(fields map[string]*pb.Value, distance float64) map[string]*pb.Value {
+	if q.Nearest != nil && q.Nearest.DistanceField != "" {
+		fields = maps.Clone(fields)
+		if fields == nil {
+			fields = map[string]*pb.Value{}
+		}
+		fields[q.Nearest.DistanceField] = &pb.Value{ValueType: &pb.Value_DoubleValue{DoubleValue: distance}}
+	}
+	return q.applyProjection(fields)
 }

@@ -46,11 +46,10 @@ against a store serving four collections costs work on every write with no
 query able to read it. `-collection a,b` and `-all` override the default, and
 `-dry-run` prints the selection without writing.
 
-`arrayConfig: CONTAINS` fields are supported (see below). Vector indexes are
-skipped, with the reason printed: an approximate-nearest-neighbour structure is
-not an ordering and cannot be expressed as a sort-key range. Approximating one
-would produce an index the planner accepts and then serves wrong results from,
-which is worse than not having it.
+`arrayConfig: CONTAINS` fields are supported (see below). Vector
+indexes are registered from the same file but are a different structure, held in
+kord's memory: see [vector-search.md](vector-search.md). Nothing below applies
+to them, and they need no backfill.
 
 ---
 

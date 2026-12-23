@@ -27,22 +27,10 @@ var ErrStop = fmt.Errorf("kor: stop iteration")
 // while full Firestore filter/order/cursor semantics are always re-evaluated
 // in Go via the query package. Narrowing may over-include, never exclude.
 func (s *Store) RunQuery(ctx context.Context, q *query.Query, yield func(*Doc) error) error {
-	where, args := s.baseConditions(q)
-
-	if probes, ok := containmentProbes(q.Where); ok {
-		for _, group := range probes {
-			or := "("
-			for i, p := range group {
-				if i > 0 {
-					or += " OR "
-				}
-				args = append(args, p)
-				or += fmt.Sprintf("data @> $%d", len(args))
-			}
-			or += ")"
-			where += " AND " + or
-		}
+	if q.Nearest != nil {
+		return s.runNearest(ctx, q, yield)
 	}
+	where, args, _ := s.narrow(q)
 
 	// A composite index serves this only if one exists, is backfilled, and
 	// covers the shape exactly. Anything else falls back below to runGeneral,
@@ -201,7 +189,7 @@ func (s *Store) RunCount(ctx context.Context, q *query.Query, upTo int64) (int64
 	// Filter-less, cursor-less counts (the "how many documents in this
 	// collection" shape) reduce exactly to SQL count(*) — no need to stream
 	// and decode every document.
-	if q.Where == nil && q.Start == nil && q.End == nil && q.Offset == 0 {
+	if q.Nearest == nil && q.Where == nil && q.Start == nil && q.End == nil && q.Offset == 0 {
 		where, args := s.baseConditions(q)
 		var n int64
 		if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM documents WHERE `+where, args...).Scan(&n); err != nil {
@@ -226,6 +214,30 @@ func (s *Store) RunCount(ctx context.Context, q *query.Query, upTo int64) (int64
 		return nil
 	})
 	return n, err
+}
+
+// narrow builds the SQL condition for a query's candidates: its collection
+// bounds and a containment probe for each filter that allows one. probed reports
+// whether there were any.
+func (s *Store) narrow(q *query.Query) (where string, args []any, probed bool) {
+	where, args = s.baseConditions(q)
+	probes, ok := containmentProbes(q.Where)
+	if !ok {
+		return where, args, false
+	}
+	for _, group := range probes {
+		or := "("
+		for i, p := range group {
+			if i > 0 {
+				or += " OR "
+			}
+			args = append(args, p)
+			or += fmt.Sprintf("data @> $%d", len(args))
+		}
+		or += ")"
+		where += " AND " + or
+	}
+	return where, args, len(probes) > 0
 }
 
 func (s *Store) baseConditions(q *query.Query) (string, []any) {

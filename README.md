@@ -123,15 +123,15 @@ Firestore semantics are re-evaluated in Go. The general path is the reference
 implementation: the planner declines any shape it cannot serve exactly, and
 the index path is diffed against both it and the Google emulator.
 
-Honest gaps in the index path: vector indexes are not served (an
-approximate-nearest-neighbour structure is not an ordering, so it is skipped
-loudly when parsing your config), and the planner declines `OR` composites
-across different fields and a second inequality field. Both fall back to the
-general path, which answers them correctly.
+Honest gaps in the index path: the planner declines `OR` composites across
+different fields and a second inequality field. Both fall back to the general
+path, which answers them correctly.
 
-Vector values are stored and returned exactly, as packed floats in their own
-table rather than in the document's JSON. Vector queries (`find_nearest`) are
-refused with `UNIMPLEMENTED` until they can be answered correctly.
+Vector queries (`find_nearest`) return exact results, not approximate ones, for
+all three distance measures, with filters, thresholds and collection groups.
+They work without an index by scoring every matching document; a
+[vector index](docs/vector-search.md) makes them fast. No Postgres extension is
+involved.
 
 On the roadmap (in build order):
 

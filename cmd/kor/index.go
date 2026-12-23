@@ -75,7 +75,7 @@ func runIndexApply(args []string) {
 		fatal("open %s: %v", *file, err)
 	}
 	defer f.Close()
-	defs, skipped, err := index.ParseConfig(f)
+	defs, vectorDefs, skipped, err := index.ParseConfig(f)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -114,6 +114,12 @@ func runIndexApply(args []string) {
 			selected = append(selected, d)
 		}
 	}
+	var vectors []index.VectorDef
+	for _, d := range vectorDefs {
+		if want == nil || want[d.CollectionID] {
+			vectors = append(vectors, d)
+		}
+	}
 	sort.Slice(selected, func(i, j int) bool { return selected[i].Spec() < selected[j].Spec() })
 
 	for _, sk := range skipped {
@@ -124,9 +130,20 @@ func runIndexApply(args []string) {
 	for _, d := range selected {
 		fmt.Printf("INDEX %s\n", d.Spec())
 	}
-	fmt.Printf("\n%d definition(s) selected from %d in %s\n", len(selected), len(defs), *file)
+	for _, d := range vectors {
+		fmt.Printf("INDEX %s\n", d.Spec())
+	}
+	fmt.Printf("\n%d definition(s) selected from %d in %s\n",
+		len(selected)+len(vectors), len(defs)+len(vectorDefs), *file)
 	if *dry {
 		return
+	}
+	if len(vectors) > 0 {
+		if err := s.RegisterVectorIndexes(ctx, vectors); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("registered %d vector index(es). kord loads them into memory within 30 seconds; "+
+			"they need no backfill.\n", len(vectors))
 	}
 	if len(selected) == 0 {
 		return
@@ -169,8 +186,21 @@ func runIndexList(args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	vectors, err := s.ListVectorIndexes(ctx)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if len(vectors) > 0 {
+		fmt.Println("VECTOR INDEXES (in kord's memory; see kord_vector_index_rows in its metrics)")
+		for _, d := range vectors {
+			fmt.Printf("  %s\n", d.Spec())
+		}
+		fmt.Println()
+	}
 	if len(rows) == 0 {
-		fmt.Println("no indexes registered")
+		if len(vectors) == 0 {
+			fmt.Println("no indexes registered")
+		}
 		return
 	}
 	fmt.Printf("%-9s %12s  %s\n", "STATUS", "ENTRIES", "SPEC")
@@ -236,12 +266,25 @@ func runIndexDrop(args []string) {
 	if *spec == "" {
 		fatal("-spec is required")
 	}
+	ctx := context.Background()
+	if d, ok := index.ParseVectorSpec(*spec); ok {
+		s := openAdminStore(ctx, *dsn)
+		defer s.Close()
+		found, err := s.DropVectorIndex(ctx, d)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if !found {
+			fatal("no vector index %q", *spec)
+		}
+		fmt.Printf("dropped %s. kord frees its memory within 30 seconds.\n", d.Spec())
+		return
+	}
 	d, err := index.ParseSpec(*spec)
 	if err != nil {
 		fatal("%v", err)
 	}
 
-	ctx := context.Background()
 	s := openAdminStore(ctx, *dsn)
 	defer s.Close()
 

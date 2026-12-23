@@ -80,7 +80,6 @@ func TestVectorsLiveOutsideTheJSON(t *testing.T) {
 		"precise":   vec(0.1, math.Inf(1), math.Copysign(0, -1)),                     // needs float64
 		"nested":    mapOf(map[string]*pb.Value{"deep": vec(1, 2), "n": integer(1)}), // inside a map
 		"list":      arrayOf(vec(7, 8), str("y")),                                    // inside an array: stays inline
-		"empty":     vec(),
 		"odd key.":  vec(4),
 	}
 	mustCommit(t, s, setWrite(name, fields))

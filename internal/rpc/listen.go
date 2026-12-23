@@ -175,6 +175,10 @@ func (l *listener) addTarget(ctx context.Context, pt *pb.Target) error {
 	switch tt := pt.GetTargetType().(type) {
 	case *pb.Target_Query:
 		wt.q, parseErr = query.Parse(tt.Query.GetParent(), tt.Query.GetStructuredQuery())
+		if parseErr == nil && wt.q.Nearest != nil {
+			// No client SDK offers a listener on a vector query.
+			parseErr = status.Error(codes.Unimplemented, "kor: vector queries cannot be listened to")
+		}
 		if parseErr == nil {
 			wt.rerun = wt.q.Limit >= 0 || wt.q.Offset > 0
 		}
@@ -418,7 +422,7 @@ func (l *listener) sendDoc(wt *watchTarget, d *store.Doc) error {
 		return err
 	}
 	if wt.q != nil {
-		pd.Fields = wt.q.ApplyProjection(pd.Fields)
+		pd.Fields = wt.q.ResultFields(pd.Fields, 0)
 	}
 	wt.known[d.Name] = d.UpdateTime
 	return l.send(&pb.ListenResponse{ResponseType: &pb.ListenResponse_DocumentChange{DocumentChange: &pb.DocumentChange{

@@ -26,6 +26,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -57,7 +58,14 @@ func Distance(m Measure, q, x []float64) float64 {
 			nq += v * v
 			nx += x[i] * x[i]
 		}
-		return 1 - d/(math.Sqrt(nq)*math.Sqrt(nx))
+		// The root of the product, not the product of the roots: it makes the
+		// distance between parallel vectors exactly 0 far more often, and a
+		// threshold of 0 is a reasonable thing to ask for.
+		n := nq * nx
+		if n < 1e-290 || n > 1e290 {
+			return 1 - d/(math.Sqrt(nq)*math.Sqrt(nx))
+		}
+		return 1 - d/math.Sqrt(n)
 	default:
 		var d float64
 		for i, v := range q {
@@ -89,8 +97,7 @@ type row struct {
 	scale float64 // s
 	resid float64 // |r|, rounded up
 	norm  float64 // |x|
-	ver   int64
-	scope uint32 // interned parent path
+	scope uint32  // interned parent path
 	live  bool
 	// wild marks a row whose bound arithmetic is not finite (NaN, infinite or
 	// overflowing components). It is never pruned, so the caller judges it on
@@ -179,9 +186,9 @@ func quantize(x []float64, stride int) quantized {
 }
 
 // Upsert stores or replaces the vector of id. scope is the path of the
-// document's parent, for queries limited to one collection path; ver is handed
-// back by Search so a caller can tell which version was scored.
-func (ix *Index) Upsert(id, scope string, ver int64, x []float64) {
+// document's parent, for queries limited to part of the hierarchy. x must have Dim
+// components.
+func (ix *Index) Upsert(id, scope string, x []float64) {
 	z := quantize(x, ix.stride)
 
 	ix.mu.Lock()
@@ -208,7 +215,7 @@ func (ix *Index) Upsert(id, scope string, ver int64, x []float64) {
 		ix.scopes[scope] = sc
 	}
 	copy(ix.code(slot), z.code)
-	ix.rows[slot] = row{scale: z.scale, resid: z.resid, norm: z.norm, ver: ver, scope: sc, live: true, wild: z.wild}
+	ix.rows[slot] = row{scale: z.scale, resid: z.resid, norm: z.norm, scope: sc, live: true, wild: z.wild}
 }
 
 // Delete removes id. Removing an id that is not there is a no-op.
@@ -230,8 +237,9 @@ type Query struct {
 	Measure Measure
 	Vector  []float64
 	K       int
-	// Scope limits the search to one parent path; nil searches everything.
-	Scope *string
+	// Scope limits the search to one parent path, and Under to a parent path
+	// and everything below it. nil does not limit.
+	Scope, Under *string
 	// IDs, when non-nil, limits the search to these ids. Unknown ids are
 	// ignored.
 	IDs []string
@@ -243,28 +251,34 @@ type Query struct {
 // true distance can have.
 type Candidate struct {
 	ID    string
-	Ver   int64
 	Lower float64
 }
 
 // Search returns every row that can be among the K nearest, best case first.
-// Rows that are not returned are provably not in the answer.
-func (ix *Index) Search(q Query) []Candidate {
+// Rows that are not returned are provably not in the answer. all reports that no
+// eligible row was left out.
+func (ix *Index) Search(q Query) (out []Candidate, all bool) {
 	if q.K <= 0 || len(q.Vector) != ix.dim {
-		return nil
+		return nil, false
 	}
 	z := quantize(q.Vector, ix.stride)
 
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 
-	s := scan{ix: ix, q: &q, z: &z, scope: -1}
-	if q.Scope != nil {
-		sc, ok := ix.scopes[*q.Scope]
-		if !ok {
-			return nil
+	s := scan{ix: ix, q: &q, z: &z}
+	if q.Scope != nil || q.Under != nil {
+		s.scopes = make([]bool, len(ix.scopes))
+		if q.Scope != nil {
+			if sc, ok := ix.scopes[*q.Scope]; ok {
+				s.scopes[sc] = true
+			}
+		} else {
+			for path, sc := range ix.scopes {
+				rest, ok := strings.CutPrefix(path, *q.Under)
+				s.scopes[sc] = ok && (rest == "" || rest[0] == '/')
+			}
 		}
-		s.scope = int64(sc)
 	}
 	n := len(ix.rows)
 	if q.IDs != nil {
@@ -280,7 +294,7 @@ func (ix *Index) Search(q Query) []Candidate {
 		n = len(s.slots)
 	}
 	if n == 0 {
-		return nil
+		return nil, true
 	}
 
 	w := q.Workers
@@ -311,9 +325,10 @@ func (ix *Index) Search(q Query) []Candidate {
 		}
 	}
 	cut := worst.cut(q.K)
-	total := 0
+	total, seen := 0, 0
 	for _, p := range parts {
 		total += len(p.hits)
+		seen += p.seen
 	}
 	hits := make([]hit, 0, min(total, 4*q.K))
 	for _, p := range parts {
@@ -332,11 +347,11 @@ func (ix *Index) Search(q Query) []Candidate {
 		}
 		return int(a.slot) - int(b.slot)
 	})
-	out := make([]Candidate, len(hits))
+	out = make([]Candidate, len(hits))
 	for i, h := range hits {
-		out[i] = Candidate{ID: ix.ids[h.slot], Ver: ix.rows[h.slot].ver, Lower: s.key(h.lower)}
+		out[i] = Candidate{ID: ix.ids[h.slot], Lower: s.key(h.lower)}
 	}
-	return out
+	return out, len(hits) == seen
 }
 
 // minWorkerBytes is the least code worth handing to another goroutine: a few
@@ -351,6 +366,7 @@ type hit struct {
 type part struct {
 	hits  []hit
 	worst maxHeap
+	seen  int // eligible rows
 }
 
 type scan struct {
@@ -358,7 +374,8 @@ type scan struct {
 	q     *Query
 	z     *quantized
 	slots []int32
-	scope int64
+	// scopes, when not nil, says for each interned scope whether it is searched.
+	scopes []bool
 }
 
 // run scores rows [lo, hi) in "cost" space, a monotone stand-in for the
@@ -377,9 +394,10 @@ func (s *scan) run(p *part, lo, hi int) {
 			slot = s.slots[i]
 		}
 		r := &ix.rows[slot]
-		if !r.live || (s.scope >= 0 && int64(r.scope) != s.scope) {
+		if !r.live || (s.scopes != nil && !s.scopes[r.scope]) {
 			continue
 		}
+		p.seen++
 		if r.wild || z.wild {
 			p.hits = append(p.hits, hit{slot, math.Inf(-1)})
 			continue

@@ -38,6 +38,10 @@ import (
 // is one small read against a table with a handful of rows.
 const indexReloadInterval = 30 * time.Second
 
+// vectorCatchUpInterval bounds how many changes a vector query can find waiting
+// for it. Queries apply what is left themselves, so this is about latency only.
+const vectorCatchUpInterval = 5 * time.Second
+
 func main() {
 	listen := flag.String("listen", envOr("KORD_LISTEN", "127.0.0.1:6565"), "address to serve gRPC on")
 	dsn := flag.String("pg-dsn", os.Getenv("KORD_PG_DSN"), "PostgreSQL DSN (required)")
@@ -115,6 +119,24 @@ func main() {
 	} else if n > 0 {
 		log.Info("composite indexes loaded", "ready", n)
 	}
+	// Vector indexes load in the background; queries that need one wait for it.
+	if err := st.LoadVectorIndexes(ctx); err != nil {
+		log.Warn("loading vector indexes", "err", err)
+	}
+	go func() {
+		t := time.NewTicker(vectorCatchUpInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := st.CatchUpVectorIndexes(ctx); err != nil && ctx.Err() == nil {
+					log.Warn("following changes for vector indexes", "err", err)
+				}
+			}
+		}
+	}()
 	go func() {
 		t := time.NewTicker(indexReloadInterval)
 		defer t.Stop()
@@ -125,6 +147,9 @@ func main() {
 			case <-t.C:
 				if _, err := st.LoadIndexes(ctx); err != nil {
 					log.Warn("reloading composite indexes", "err", err)
+				}
+				if err := st.LoadVectorIndexes(ctx); err != nil {
+					log.Warn("reloading vector indexes", "err", err)
 				}
 				// Picks up feed-image registrations made by the CLI.
 				if _, err := st.LoadFeedImages(ctx); err != nil {

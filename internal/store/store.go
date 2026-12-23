@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,9 +40,17 @@ type Store struct {
 	// indexedContains counts index-served queries whose definition fans a
 	// document out per array element.
 	indexedContains atomic.Int64
+	// nearestIndexed counts vector queries served from a vector index.
+	nearestIndexed atomic.Int64
 	// feedImages is the set of collections whose change-feed rows carry
 	// before/after documents (see RegisterFeedImages). nil = none.
 	feedImages atomic.Pointer[map[string]bool]
+	vectors    vectorRegistry
+	// life ends when the store closes, and background counts the goroutines
+	// that have to stop before the pool can.
+	life       context.Context
+	end        context.CancelFunc
+	background sync.WaitGroup
 }
 
 // Doc is a stored document.
@@ -50,6 +59,9 @@ type Doc struct {
 	Fields     map[string]*pb.Value
 	CreateTime time.Time
 	UpdateTime time.Time
+
+	// Distance is set on the results of a vector query.
+	Distance float64
 
 	vectors int // how many of its vectors are in document_vectors
 }
@@ -76,6 +88,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		return nil, fmt.Errorf("store: connect: %w", err)
 	}
 	s := &Store{Pool: pool}
+	s.life, s.end = context.WithCancel(context.Background())
 	if err := s.migrate(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -87,7 +100,11 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Close() { s.Pool.Close() }
+func (s *Store) Close() {
+	s.end()
+	s.background.Wait()
+	s.Pool.Close()
+}
 
 func (s *Store) migrate(ctx context.Context) error {
 	_, err := s.Pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -173,10 +190,19 @@ func ParseDocumentName(name string) (DocPath, error) {
 // GetDocuments fetches the named documents. Missing names are simply absent
 // from the result map.
 func (s *Store) GetDocuments(ctx context.Context, names []string) (map[string]*Doc, error) {
+	return getDocuments(ctx, s.Pool, names)
+}
+
+// querier is a pool or a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func getDocuments(ctx context.Context, db querier, names []string) (map[string]*Doc, error) {
 	if len(names) == 0 {
 		return map[string]*Doc{}, nil
 	}
-	rows, err := s.Pool.Query(ctx,
+	rows, err := db.Query(ctx,
 		`SELECT `+docColumns+` FROM documents WHERE name = ANY($1)`, names)
 	if err != nil {
 		return nil, fmt.Errorf("store: get documents: %w", err)
@@ -406,6 +432,9 @@ func (s *Store) applyCommit(ctx context.Context, ws []*pb.Write, extraLocks []st
 			continue
 		}
 		if st.Exists {
+			if err := value.CheckVectors(st.Fields); err != nil {
+				return nil, time.Time{}, status.Errorf(codes.InvalidArgument, "document %s: %v", name, err)
+			}
 			data, vecs, err := value.SplitFields(st.Fields)
 			if err != nil {
 				return nil, time.Time{}, status.Errorf(codes.InvalidArgument, "document %s: %v", name, err)

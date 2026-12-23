@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -26,8 +27,7 @@ type fileIndex struct {
 type fileField struct {
 	FieldPath string `json:"fieldPath"`
 	Order     string `json:"order"`
-	// Present for array-contains and vector indexes, which are different data
-	// structures rather than orderings.
+	// Present for array-contains and vector indexes.
 	ArrayConfig  string          `json:"arrayConfig"`
 	VectorConfig json.RawMessage `json:"vectorConfig"`
 }
@@ -43,28 +43,40 @@ type Skipped struct {
 // ParseConfig reads firestore.indexes.json into definitions Kor can serve,
 // alongside the ones it cannot.
 //
-// Unsupported kinds are skipped, never approximated. An array-contains index is
-// an inverted index over element values and a vector index is an ANN structure;
-// neither is an ordering, so neither can be expressed as a sortkey range.
-// Pretending otherwise would produce an index that plans and returns wrong
-// results, which is worse than not having it.
-func ParseConfig(r io.Reader) ([]Def, []Skipped, error) {
+// Unsupported kinds are skipped, never approximated: an index that plans and
+// returns wrong results is worse than not having it.
+//
+// Vector indexes come back separately, because they are not orderings and are
+// not stored as entries. Firestore needs one per combination of filter fields;
+// Kor applies filters after the search, so all of those become one definition
+// per vector field and dimension.
+func ParseConfig(r io.Reader) ([]Def, []VectorDef, []Skipped, error) {
 	var cfg fileConfig
 	if err := json.NewDecoder(r).Decode(&cfg); err != nil {
-		return nil, nil, fmt.Errorf("index: parse config: %w", err)
+		return nil, nil, nil, fmt.Errorf("index: parse config: %w", err)
 	}
 
 	var defs []Def
+	var vectors []VectorDef
 	var skipped []Skipped
 	seen := map[int64]bool{}
 
 	for _, fi := range cfg.Indexes {
 		if fi.CollectionGroup == "" {
-			return nil, nil, fmt.Errorf("index: entry with no collectionGroup")
+			return nil, nil, nil, fmt.Errorf("index: entry with no collectionGroup")
 		}
 		d := Def{
 			CollectionID: fi.CollectionGroup,
 			Group:        strings.EqualFold(fi.QueryScope, "COLLECTION_GROUP"),
+		}
+		if vd, found, err := parseVectorIndex(fi); err != nil {
+			skipped = append(skipped, Skipped{Collection: fi.CollectionGroup, Reason: err.Error()})
+			continue
+		} else if found {
+			if !slices.Contains(vectors, vd) {
+				vectors = append(vectors, vd)
+			}
+			continue
 		}
 		var reason string
 		for _, ff := range fi.Fields {
@@ -80,8 +92,6 @@ func ParseConfig(r io.Reader) ([]Def, []Skipped, error) {
 				}
 				d.Fields = append(d.Fields, Field{Path: ff.FieldPath, Contains: true})
 				continue
-			case len(ff.VectorConfig) > 0:
-				reason = "vector index: an approximate-nearest-neighbour structure, not an ordering"
 			case ff.FieldPath == "":
 				reason = "field with no fieldPath"
 			}
@@ -118,7 +128,7 @@ func ParseConfig(r io.Reader) ([]Def, []Skipped, error) {
 		}
 		defs = append(defs, d)
 	}
-	return defs, skipped, nil
+	return defs, vectors, skipped, nil
 }
 
 // ParseSpec reconstructs a Def from the canonical spec string, so Postgres can

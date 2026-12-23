@@ -116,7 +116,7 @@ func fill(dim int, f func(int) float64) []float64 {
 // gives exactly the answer that scoring everything gives.
 func checkComplete(t *testing.T, label string, ix *Index, q Query, vecs map[string][]float64, keep func(string) bool) int {
 	t.Helper()
-	cands := ix.Search(q)
+	cands, all := ix.Search(q)
 	got := map[string][]float64{}
 	for _, c := range cands {
 		x, ok := vecs[c.ID]
@@ -142,6 +142,9 @@ func checkComplete(t *testing.T, label string, ix *Index, q Query, vecs map[stri
 			t.Fatalf("%s: rank %d: got %+v want %+v", label, i, have[min(i, len(have)-1)], want[i])
 		}
 	}
+	if all != (len(cands) == len(want)) {
+		t.Fatalf("%s: all=%v with %d candidates of %d rows", label, all, len(cands), len(want))
+	}
 	return len(cands)
 }
 
@@ -157,7 +160,7 @@ func TestSearchNeverMissesANeighbour(t *testing.T) {
 				all = append(all, x)
 				id := fmt.Sprintf("d%04d", i)
 				vecs[id] = x
-				ix.Upsert(id, "p", int64(i), x)
+				ix.Upsert(id, "p", x)
 			}
 			for _, m := range measures {
 				for _, k := range []int{1, 10, 1000} {
@@ -186,12 +189,13 @@ func TestSearchNeverMissesANeighbour(t *testing.T) {
 
 func TestNonFiniteRowsAreAlwaysReturned(t *testing.T) {
 	ix := New(2)
-	ix.Upsert("near", "p", 0, []float64{1, 0})
-	ix.Upsert("nan", "p", 0, []float64{math.NaN(), 0})
-	ix.Upsert("inf", "p", 0, []float64{math.Inf(1), 0})
-	ix.Upsert("far", "p", 0, []float64{1000, 0})
+	ix.Upsert("near", "p", []float64{1, 0})
+	ix.Upsert("nan", "p", []float64{math.NaN(), 0})
+	ix.Upsert("inf", "p", []float64{math.Inf(1), 0})
+	ix.Upsert("far", "p", []float64{1000, 0})
 	seen := map[string]bool{}
-	for _, c := range ix.Search(Query{Measure: Euclidean, Vector: []float64{1, 0}, K: 1}) {
+	cands, _ := ix.Search(Query{Measure: Euclidean, Vector: []float64{1, 0}, K: 1})
+	for _, c := range cands {
 		seen[c.ID] = true
 	}
 	if !seen["near"] || !seen["nan"] || !seen["inf"] || seen["far"] {
@@ -211,7 +215,7 @@ func TestUpsertDeleteReuse(t *testing.T) {
 			delete(vecs, id)
 		} else {
 			x := shapes["gaussian"](r, dim, 0, nil)
-			ix.Upsert(id, "p", int64(step), x)
+			ix.Upsert(id, "p", x)
 			vecs[id] = x
 		}
 		if step%1500 == 0 {
@@ -228,23 +232,48 @@ func TestUpsertDeleteReuse(t *testing.T) {
 
 func TestScopeAndEmpty(t *testing.T) {
 	ix := New(2)
-	q := Query{Measure: Euclidean, Vector: []float64{0, 0}, K: 5}
-	if got := ix.Search(q); got != nil {
+	search := func(q Query) string {
+		q.Measure, q.Vector, q.K = Euclidean, []float64{0, 0}, 5
+		cands, _ := ix.Search(q)
+		ids := make([]string, len(cands))
+		for i, c := range cands {
+			ids[i] = c.ID
+		}
+		return fmt.Sprint(ids)
+	}
+	if got := search(Query{}); got != "[]" {
 		t.Fatalf("empty index returned %v", got)
 	}
-	ix.Upsert("a/1", "a", 7, []float64{1, 1})
-	ix.Upsert("b/1", "b", 8, []float64{2, 2})
-	scope, none := "b", "c"
-	q.Scope = &scope
-	if got := ix.Search(q); len(got) != 1 || got[0].ID != "b/1" || got[0].Ver != 8 {
-		t.Fatalf("scoped: %v", got)
+	for i, scope := range []string{"a", "a/x/b", "ab"} {
+		ix.Upsert(scope+"!", scope, []float64{float64(i), 0})
 	}
-	q.Scope = &none
-	if got := ix.Search(q); got != nil {
-		t.Fatalf("unknown scope returned %v", got)
+	ptr := func(s string) *string { return &s }
+	for _, c := range []struct {
+		q    Query
+		want string
+	}{
+		{Query{}, "[a! a/x/b! ab!]"},
+		{Query{Scope: ptr("a")}, "[a!]"},
+		{Query{Under: ptr("a")}, "[a! a/x/b!]"}, // not "ab"
+		{Query{Scope: ptr("nowhere")}, "[]"},
+		{Query{Under: ptr("a"), IDs: []string{"ab!", "a!"}}, "[a!]"},
+	} {
+		if got := search(c.q); got != c.want {
+			t.Errorf("%+v: got %s want %s", c.q, got, c.want)
+		}
 	}
-	if got := ix.Search(Query{Measure: Euclidean, Vector: []float64{1}, K: 1}); got != nil {
+	if got, _ := ix.Search(Query{Measure: Euclidean, Vector: []float64{1}, K: 1}); got != nil {
 		t.Fatalf("wrong dimension returned %v", got)
+	}
+}
+
+func TestParallelVectorsAreAtDistanceZero(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 5))
+	for range 2000 {
+		x := fill(1+r.IntN(64), func(int) float64 { return r.NormFloat64() })
+		if d := Distance(Cosine, x, x); d != 0 {
+			t.Fatalf("distance to itself is %v", d)
+		}
 	}
 }
 
@@ -260,7 +289,7 @@ func TestConcurrentUse(t *testing.T) {
 				x := shapes["gaussian"](r, 64, 0, nil)
 				switch id := strconv.Itoa(r.IntN(200)); r.IntN(3) {
 				case 0:
-					ix.Upsert(id, "p", 0, x)
+					ix.Upsert(id, "p", x)
 				case 1:
 					ix.Delete(id)
 				default:
@@ -314,7 +343,7 @@ func TestLatencyReport(t *testing.T) {
 			defer wg.Done()
 			r := rand.New(rand.NewPCG(uint64(g), 9))
 			for i := g; i < n; i += gen {
-				ix.Upsert(strconv.Itoa(i), "p", 0, vec(r, r.IntN(len(centres))))
+				ix.Upsert(strconv.Itoa(i), "p", vec(r, r.IntN(len(centres))))
 			}
 		}()
 	}
@@ -331,8 +360,9 @@ func TestLatencyReport(t *testing.T) {
 		for _, v := range queries {
 			q.Vector = v
 			t0 := time.Now()
-			cands += len(ix.Search(q))
+			c, _ := ix.Search(q)
 			took = append(took, time.Since(t0))
+			cands += len(c)
 		}
 		slices.Sort(took)
 		t.Logf("%-28s p50 %8.2fms  p95 %8.2fms  candidates/query %d", label,

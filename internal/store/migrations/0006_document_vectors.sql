@@ -32,3 +32,10 @@ CREATE INDEX document_vectors_field_idx ON document_vectors (collection_id, fiel
 -- Lets a read skip document_vectors for the documents that have none, which is
 -- nearly all of them. A constant default does not rewrite the table.
 ALTER TABLE documents ADD COLUMN has_vectors boolean NOT NULL DEFAULT false;
+
+-- Registered vector indexes. Each is held in memory by kord and rebuilt from
+-- document_vectors at start-up, so there are no entries to store or backfill.
+CREATE TABLE vector_index_defs (
+    spec          text PRIMARY KEY COLLATE "C",
+    registered_at timestamptz NOT NULL DEFAULT now()
+);

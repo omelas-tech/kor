@@ -3,6 +3,7 @@ package value
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 
@@ -80,6 +81,91 @@ func PackVector(v *pb.Value) (data []byte, ok bool) {
 		data = binary.LittleEndian.AppendUint64(data, math.Float64bits(el.GetDoubleValue()))
 	}
 	return data, true
+}
+
+// MaxVectorDim is Firestore's limit on the dimensions of a vector.
+const MaxVectorDim = 2048
+
+// Vector returns the components of a vector value.
+func Vector(v *pb.Value) ([]float64, bool) {
+	m := v.GetMapValue()
+	if m == nil || !isVector(m) {
+		return nil, false
+	}
+	elems := m.GetFields()["value"].GetArrayValue().GetValues()
+	out := make([]float64, len(elems))
+	for i, el := range elems {
+		d, ok := el.GetValueType().(*pb.Value_DoubleValue)
+		if !ok {
+			return nil, false
+		}
+		out[i] = d.DoubleValue
+	}
+	return out, len(out) > 0
+}
+
+// CheckVector applies Firestore's rules for a vector value. The messages are
+// Firestore's own.
+func CheckVector(v *pb.Value) error {
+	m := v.GetMapValue()
+	if m == nil || !isVector(m) {
+		return errors.New("Query Value must be of type vector.")
+	}
+	if len(m.GetFields()) != 2 {
+		return errors.New("Vector value map has extraneous entries.")
+	}
+	arr, ok := m.GetFields()["value"].GetValueType().(*pb.Value_ArrayValue)
+	if !ok {
+		return errors.New("Vector value must be an array.")
+	}
+	elems := arr.ArrayValue.GetValues()
+	if len(elems) == 0 {
+		return errors.New("Cannot have a zero length vector.")
+	}
+	if len(elems) > MaxVectorDim {
+		return fmt.Errorf("Vectors must be at most %d dimensions.", MaxVectorDim)
+	}
+	for _, el := range elems {
+		d, ok := el.GetValueType().(*pb.Value_DoubleValue)
+		if !ok {
+			return errors.New("Vector must only contain values of type 'double'")
+		}
+		if math.IsNaN(d.DoubleValue) {
+			return errors.New("Vector cannot contain NaN values.")
+		}
+	}
+	return nil
+}
+
+// CheckVectors applies CheckVector to every vector in a document.
+func CheckVectors(fields map[string]*pb.Value) error {
+	for k, v := range fields {
+		if err := checkVectorsIn(v); err != nil {
+			return fmt.Errorf("field %q: %w", k, err)
+		}
+	}
+	return nil
+}
+
+func checkVectorsIn(v *pb.Value) error {
+	switch t := v.GetValueType().(type) {
+	case *pb.Value_MapValue:
+		if isVector(t.MapValue) {
+			return CheckVector(v)
+		}
+		for _, f := range t.MapValue.GetFields() {
+			if err := checkVectorsIn(f); err != nil {
+				return err
+			}
+		}
+	case *pb.Value_ArrayValue:
+		for _, el := range t.ArrayValue.GetValues() {
+			if err := checkVectorsIn(el); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // VectorComponents decodes the output of PackVector.

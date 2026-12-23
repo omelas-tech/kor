@@ -112,7 +112,7 @@ func (s *Server) RunQuery(req *pb.RunQueryRequest, stream pb.Firestore_RunQueryS
 		if err != nil {
 			return err
 		}
-		d.Fields = q.ApplyProjection(d.Fields)
+		d.Fields = q.ResultFields(d.Fields, doc.Distance)
 		sent++
 		return stream.Send(&pb.RunQueryResponse{Document: d, ReadTime: readTime})
 	})
@@ -385,7 +385,7 @@ func (s *Server) runQuerySecured(req *pb.RunQueryRequest, stream pb.Firestore_Ru
 		if err != nil {
 			return err
 		}
-		d.Fields = q.ApplyProjection(d.Fields)
+		d.Fields = q.ResultFields(d.Fields, doc.Distance)
 		if err := stream.Send(&pb.RunQueryResponse{Document: d, ReadTime: readTime}); err != nil {
 			return err
 		}

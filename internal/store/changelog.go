@@ -273,7 +273,8 @@ func (s *Store) capturesImages(collectionID string) bool {
 // feed must outlive the slowest consumer's downtime, and only the operator
 // knows what that is. Pruning below a consumer's cursor does not error — it
 // silently makes that consumer's resume position meaningless, which is why this
-// is explicit rather than automatic.
+// is explicit rather than automatic. Loaded vector indexes are consumers too:
+// keep at least an hour (see feedGrace).
 func (s *Store) PruneChanges(ctx context.Context, olderThan time.Duration) (int64, error) {
 	tag, err := s.Pool.Exec(ctx,
 		`DELETE FROM changelog WHERE at < now() - $1::interval`,

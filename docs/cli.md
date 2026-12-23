@@ -185,9 +185,9 @@ Firestore; applying all of it to a store serving four collections registers
 indexes whose only effect is work on every write, with nothing able to read
 them.
 
-Array-contains and vector indexes in the file are skipped with a printed reason:
-they are different data structures, not orderings, and cannot be expressed as a
-sort-key range.
+Vector indexes in the file are registered too. They need no backfill: kord loads
+them into memory. `drop` takes their spec as `list` prints it, for example
+`-spec 'art|embedding vector(1280)'`. See [vector-search.md](vector-search.md).
 
 kord re-reads the registry every 30 seconds, so all of this takes effect on a
 running server. Full detail: [indexes.md](indexes.md).

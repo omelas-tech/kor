@@ -52,6 +52,18 @@ the general path — which proves consistency, not correctness. The run asserts 
 non-zero count of index-served queries, because a run where the planner declined
 everything would pass while silently duplicating the first.
 
+## Vector queries
+
+`TestVectorQueriesAgainstFirestoreEmulator` does the same for `find_nearest`:
+all three measures, thresholds, filters, orderings that break ties, documents
+with no vector or one of another dimension. It also runs twice, and the second
+run requires that the vector index served the queries.
+
+Distances are compared with a tolerance of 1e-12, because the emulator adds the
+terms in a different order and the last digit moves. Two documents whose
+distances agree within it may swap places. Exact ties may not: half the vectors
+are small whole numbers so that those are common.
+
 ## What it found
 
 Four real divergences, on the first two runs, none of which I would have reached
